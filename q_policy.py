@@ -1,95 +1,58 @@
-"""Pure tabular Q-learning racing policy (96 x 9 frozen table).
+"""Pure tabular Q-learning racing policy (288 x 12 frozen table).
 
-Method
-------
 100% plain one-step tabular Q-learning starting from an all-zero Q-table and
 updated strictly by the standard Bellman TD rule:
-
     Q[s, a] += alpha * (r_train + gamma * max(Q[s', :]) - Q[s, a])
-
-All state features (centerline Menger curvatures, Ackermann steering curvature
-from obs[18], forward speed, mirrored lateral error, and single-frame sideslip
-angle from obs[13:15]) are pure functions of a single read-only observation
-frame. Inference is strictly a stateless greedy argmax lookup in the frozen
-Q-table.
+All state features are pure functions of a single read-only observation frame.
+Inference is strictly a stateless greedy argmax lookup in the frozen Q-table.
 """
 
 import math
-
 import numpy as np
-
 from lab import Lab
 
-
-# ===========================================================================
-# [TODO 1] Discrete action space (right-turn baseline view)
-# ===========================================================================
-ACTIONS = (
-    (+0.00, 3.05),  # 0: safe fallback / centerline
-    (+0.00, 4.98),  # 1: main straight full sprint
-    (+0.00, 4.55),  # 2: short straight fast cruise
-    (-0.45, 4.20),  # 3: gentle bend fast inside
-    (-0.55, 3.70),  # 4: medium bend fast inside
-    (-0.45, 3.35),  # 5: medium-sharp planted inside
-    (-0.22, 2.95),  # 6: hairpin planted inside
-    (+0.00, 2.75),  # 7: hairpin low-grip brake / slip recovery
-    (+0.40, 3.15),  # 8: outside entry / recovery
-)
+ACTIONS = ((0.0, 2.85), (0.0, 4.98), (0.38, 4.8), (0.4, 3.7), (0.38, 2.8), (-0.55, 4.65), (-0.55, 4.05), (-0.55, 3.5), (-0.55, 3.05), (-0.52, 2.65), (-0.35, 2.35), (-0.25, 2.7))
 N_ACTIONS = len(ACTIONS)
 
-
-# ===========================================================================
-# [TODO 2] State features and binning (mirrored into the right-turn view)
-# ===========================================================================
-CURV_NEAR_BINS = (0.1, 0.28, 0.5)
-CURV_MID_BINS = (0.22,)
+STATE_MODE = 'compact288'
+CURV_NOW_BINS = (0.12, 0.28, 0.5)
+CURV_APEX_BINS = (0.12, 0.28, 0.5)
+CURV_MID_BINS = (0.2, 0.48)
 CURV_FAR_BINS = (0.35,)
-SPEED_BINS = (3.25, 4.2)
-LAT_BINS = (0.25,)
-STEER_WEIGHT = 0.0
-USE_SLIP_BIN = False
-SLIP_ANGLE_BIN = 0.12
+CURV_BRAKE_BINS = (0.22, 0.48)
+SPEED_BINS = (3.1, 4.15)
+LAT_BINS = (0.15,)
+SLIP_BIN = 0.08
+STEER_WEIGHT = 0.58
+N_STATES = 288
 
-N_NEAR = 4
-N_MID = 2
-N_FAR = 2
-N_SPD = 3
-N_LAT = 2
-N_SLIP = 1
-N_STATES = N_NEAR * N_MID * N_FAR * N_SPD * N_LAT * N_SLIP  # 96
-
-SIGN_NEAR_DEADZONE = 0.04
-SIGN_FAR_DEADZONE = 0.06
-
-# Training-only physics shaping constants (never used at inference)
-A_LAT = 4.45
-A_BRAKE = 3.1
-D_MID = 0.88
-D_FAR = 1.92
-CORNER_FLOOR = 2.95
-OVERSPEED_GAIN = 1.85
-HAIRPIN_KAPPA = 0.5
-HAIRPIN_OFF_LIMIT = -0.3
-HAIRPIN_OFF_PEN = 0.55
-STRAIGHT_NEAR_K = 0.1
-STRAIGHT_MID_K = 0.18
-STRAIGHT_BONUS = 0.35
-STRAIGHT_OFF_PEN = 0.3
-STRAIGHT_LAT_PEN = 0.12
-STEER_CHANGE_PEN = 0.07
-GRIP_RISK_PEN = 0.85
-CORNER_GRIP_BONUS = 0.3
-SLIP_PEN = 1.3
-SLIP_A_LAT_SCALE = 0.82
+# Training-only physics shaping & RL constants (never used at inference)
+GAMMA = 0.85
+TIME_COST = 1.65
+A_LAT = 4.8
+A_LAT_SLIP = 3.8
+A_BRAKE = 3.45
+D_NEAR = 0.45
+D_MID = 1.35
+D_FAR = 2.65
+V_FLOOR = 2.35
+SLIP_V_CAP = 2.75
+OFF_APEX = 0.55
+OFF_ENTRY = 0.38
+OFF_EXIT = 0.36
+W_OVER = 1.7
+W_UNDER = 0.7
+W_LINE = 0.9
+W_GRIP = 0.45
+W_SLIP = 1.5
+PROGRESS_GAIN = 2.6
+GRIP_RISK_PEN = 0.45
+REPLAY_ITERS = 800
+REPLAY_ALPHA_SCALE = 0.22
 
 
-def _lookahead_points(observation):
-    """Pure helper: 5 centerline lookahead (x, y) points in meters."""
-    return np.array(observation[0:10], dtype=np.float64, copy=True).reshape(5, 2) * 5.0
-
-
-def _menger_curvature(a, b, c):
-    """Unsigned three-point Menger curvature (1/m) of a -> b -> c."""
+def _signed_menger(a, b, c):
+    """Signed three-point Menger curvature (1/m): >0 left turn, <0 right turn."""
     abx, aby = float(b[0] - a[0]), float(b[1] - a[1])
     bcx, bcy = float(c[0] - b[0]), float(c[1] - b[1])
     acx, acy = float(c[0] - a[0]), float(c[1] - a[1])
@@ -99,151 +62,191 @@ def _menger_curvature(a, b, c):
     if min(la, lb, lc) < 1e-9:
         return 0.0
     cross = abx * acy - aby * acx
-    return min(2.0 * abs(cross) / (la * lb * lc), 10.0)
+    k = 2.0 * cross / (la * lb * lc)
+    return max(-10.0, min(10.0, k))
 
 
-def _curvatures(observation):
-    """Return (k_eff_near, k_mid, k_far, k_near_raw), all >= 0, from a single frame."""
-    pts = _lookahead_points(observation)
-    k_near_raw = _menger_curvature(pts[0], pts[1], pts[2])
-    k_mid = _menger_curvature(pts[1], pts[2], pts[3])
-    k_far = _menger_curvature(pts[2], pts[3], pts[4])
+def _features(observation):
+    """Pure single-frame physical feature extraction from read-only obs."""
+    pts = np.array(observation[0:10], dtype=np.float64, copy=True).reshape(5, 2) * 5.0
+    lat = float(observation[10]) * 1.05
+    sh = float(observation[11])
+    ch = float(observation[12])
+    p_car = (-lat * sh, -lat * ch)
+
+    k_imm = _signed_menger(p_car, pts[0], pts[1])
+    k0 = _signed_menger(pts[0], pts[1], pts[2])
+    k1 = _signed_menger(pts[1], pts[2], pts[3])
+    k2 = _signed_menger(pts[2], pts[3], pts[4])
     k_steer = abs(math.tan(float(observation[18]) * 0.44)) / 0.384
-    k_eff_near = max(k_near_raw, STEER_WEIGHT * k_steer)
-    return k_eff_near, k_mid, k_far, k_near_raw
+    k_now = max(abs(k_imm), STEER_WEIGHT * k_steer)
 
-
-def _sideslip_angle(observation):
-    """Single-frame sideslip angle |beta| in radians."""
     v_fwd = 5.0 * float(observation[13])
     v_lat = abs(5.0 * float(observation[14]))
-    return math.atan2(v_lat, max(abs(v_fwd), 0.5))
+    beta = math.atan2(v_lat, max(abs(v_fwd), 0.5))
+
+    if abs(k0) >= 0.12:
+        sgn = -1.0 if k0 > 0.0 else 1.0
+    elif abs(k1) >= 0.16:
+        sgn = -1.0 if k1 > 0.0 else 1.0
+    elif abs(k2) >= 0.20:
+        sgn = -1.0 if k2 > 0.0 else 1.0
+    elif abs(k_imm) >= 0.14:
+        sgn = -1.0 if k_imm > 0.0 else 1.0
+    else:
+        sgn = 1.0
+
+    return k_imm, k0, k1, k2, k_now, v_fwd, float(observation[10]), beta, sgn
 
 
 def _turn_sign(observation):
-    """+1 in the right-turn/straight standard view, -1 for a left corner."""
-    y_near = float(observation[5])
-    if abs(y_near) >= SIGN_NEAR_DEADZONE:
-        return -1.0 if y_near > 0.0 else 1.0
-    y_far = float(observation[9])
-    if abs(y_far) >= SIGN_FAR_DEADZONE:
-        return -1.0 if y_far > 0.0 else 1.0
-    return 1.0
+    """Heading/position-invariant turn mirror sign (+1 right/straight, -1 left)."""
+    return _features(observation)[8]
+
+
+def _bin_val(val, edges):
+    b = 0
+    for e in edges:
+        if val >= e:
+            b += 1
+        else:
+            break
+    return b
 
 
 def encode_state(observation):
-    """[TODO 2] Map a read-only observation to a Q-table row index (pure)."""
-    sgn = _turn_sign(observation)
-    k_near, k_mid, k_far, _ = _curvatures(observation)
-    v_fwd = 5.0 * float(observation[13])
-    lat = sgn * float(observation[10])
+    """Map a read-only observation to a Q-table row index (pure)."""
+    k_imm, k0, k1, k2, k_now, v_fwd, lat_norm, beta, sgn = _features(observation)
+    b_now = _bin_val(k_now, CURV_NOW_BINS)
+    b_apex = _bin_val(abs(k0), CURV_APEX_BINS)
+    b_spd = _bin_val(v_fwd, SPEED_BINS)
+    b_slip = 1 if beta >= SLIP_BIN else 0
 
-    near_b = int(np.digitize(k_near, CURV_NEAR_BINS))
-    mid_b = int(np.digitize(k_mid, CURV_MID_BINS))
-    far_b = int(np.digitize(k_far, CURV_FAR_BINS))
-    spd_b = int(np.digitize(v_fwd, SPEED_BINS))
-    lat_b = int(np.digitize(lat, LAT_BINS))
+    n_apex = len(CURV_APEX_BINS) + 1
+    n_spd = len(SPEED_BINS) + 1
 
-    idx = (((near_b * N_MID + mid_b) * N_FAR + far_b) * N_SPD + spd_b) * N_LAT + lat_b
-    if USE_SLIP_BIN:
-        slip_b = 1 if _sideslip_angle(observation) >= SLIP_ANGLE_BIN else 0
-        idx = idx * N_SLIP + slip_b
-    return idx
+    if STATE_MODE == "compact288":
+        k_brake = max(abs(k1), 0.72 * abs(k2))
+        b_brk = _bin_val(k_brake, CURV_BRAKE_BINS)
+        n_brk = len(CURV_BRAKE_BINS) + 1
+        return (((b_now * n_apex + b_apex) * n_brk + b_brk) * n_spd + b_spd) * 2 + b_slip
+
+    if STATE_MODE == "compact576":
+        k_brake = max(abs(k1), 0.72 * abs(k2))
+        b_brk = _bin_val(k_brake, CURV_BRAKE_BINS)
+        b_lat = _bin_val(sgn * lat_norm, LAT_BINS)
+        n_brk = len(CURV_BRAKE_BINS) + 1
+        n_lat = len(LAT_BINS) + 1
+        return ((((b_now * n_apex + b_apex) * n_brk + b_brk) * n_spd + b_spd) * n_lat + b_lat) * 2 + b_slip
+
+    if STATE_MODE == "rich720":
+        b_mid = _bin_val(abs(k1), CURV_MID_BINS)
+        b_far = _bin_val(abs(k2), CURV_FAR_BINS)
+        n_mid = len(CURV_MID_BINS) + 1
+        n_far = len(CURV_FAR_BINS) + 1
+        return ((((b_now * n_apex + b_apex) * n_mid + b_mid) * n_far + b_far) * n_spd + b_spd) * 2 + b_slip
+
+    raise ValueError(f"Unknown STATE_MODE: {STATE_MODE}")
 
 
 def decode_action(column):
-    """Map a Q-table column to the right-turn-view (offset, speed) pair."""
     return ACTIONS[int(column)]
 
 
 def decode_action_for_obs(column, observation):
-    """Decode column and un-mirror lateral offset for this observation (pure)."""
     offset, speed = ACTIONS[int(column)]
     return (offset * _turn_sign(observation), speed)
 
 
-# ===========================================================================
-# [TODO 3] Base reward + training-only physics & grip-aligned shaping
-# ===========================================================================
 def reward(signals):
-    """[TODO 3] Per-step base reward from RewardSignals."""
-    r = 2.2 * float(signals.progress_delta_m)
+    """Per-step shortest-path reward (negative living cost prevents loitering)."""
+    r = PROGRESS_GAIN * float(signals.progress_delta_m) - TIME_COST
     r -= GRIP_RISK_PEN * float(signals.grip_risk_sq)
-
     clearance = float(signals.clearance_m)
-    if clearance < 0.15:
-        r -= 0.50 * (0.15 - clearance) / 0.15
-
-    r -= STEER_CHANGE_PEN * abs(float(signals.steering_change))
-
+    if clearance < 0.14:
+        r -= 0.60 * (0.14 - clearance) / 0.14
+    r -= 0.04 * abs(float(signals.steering_change))
     if signals.finished:
-        r += 35.0
+        r += 15.0
     elif signals.failed:
-        r -= 38.0
+        r -= 35.0
     elif signals.timed_out:
         r -= 15.0
     return r
 
 
 def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
-    """Single-frame physics braking-envelope, grip, and straight shaping (train only)."""
-    k_eff, k_mid, k_far, k_raw = _curvatures(observation)
-    beta_now = _sideslip_angle(observation)
-    beta_next = _sideslip_angle(next_obs)
-    slipping = beta_now >= SLIP_ANGLE_BIN
+    """Training-only physics shaping aligned with lap time, straight speed & corner grip."""
+    k_imm, k0, k1, k2, k_now, v_fwd, lat_norm, beta, sgn = _features(observation)
+    v_next = 5.0 * float(next_obs[13])
+    v_lat_next = abs(5.0 * float(next_obs[14]))
+    beta_next = math.atan2(v_lat_next, max(abs(v_next), 0.5))
+    slipping = beta >= SLIP_BIN
 
-    a_lat_eff = A_LAT * (SLIP_A_LAT_SCALE if slipping else 1.0)
-    v_near = max(CORNER_FLOOR, math.sqrt(a_lat_eff / max(k_eff, 1e-4)))
-    v_mid = math.sqrt(a_lat_eff / max(k_mid, 1e-4) + 2.0 * A_BRAKE * D_MID)
-    v_far = math.sqrt(a_lat_eff / max(k_far, 1e-4) + 2.0 * A_BRAKE * D_FAR)
-    v_env = min(5.0, v_near, v_mid, v_far)
+    if slipping:
+        v_env = min(SLIP_V_CAP, math.sqrt(A_LAT_SLIP / max(k_now, 1e-4)))
+    else:
+        v_now = max(V_FLOOR, math.sqrt(A_LAT / max(k_now, 1e-4)))
+        v0 = max(V_FLOOR, math.sqrt(A_LAT / max(abs(k0), 1e-4) + 2.0 * A_BRAKE * D_NEAR))
+        v1 = math.sqrt(A_LAT / max(abs(k1), 1e-4) + 2.0 * A_BRAKE * D_MID)
+        v2 = math.sqrt(A_LAT / max(abs(k2), 1e-4) + 2.0 * A_BRAKE * D_FAR)
+        v_env = min(4.98, v_now, v0, v1, v2)
 
     shape = 0.0
     if cmd_speed > v_env:
-        shape -= OVERSPEED_GAIN * (cmd_speed - v_env)
+        shape -= W_OVER * (cmd_speed - v_env)
+    elif not slipping:
+        shape -= W_UNDER * (v_env - cmd_speed)
 
-    # Hairpin inside-curb safety
-    if k_raw >= HAIRPIN_KAPPA and cmd_offset < HAIRPIN_OFF_LIMIT:
-        shape -= HAIRPIN_OFF_PEN
+    if slipping:
+        target_off = -0.25 if abs(k0) >= 0.15 else 0.0
+    elif abs(k0) >= 0.16:
+        target_off = -OFF_APEX
+    elif abs(k_imm) >= 0.22 and abs(k0) < 0.14:
+        target_off = +OFF_EXIT
+    elif abs(k1) >= 0.22 or abs(k2) >= 0.35:
+        target_off = +OFF_ENTRY
+    else:
+        target_off = 0.0
+    shape -= W_LINE * abs(cmd_offset - target_off)
 
-    # Straight-line speed & smoothness (directly aligned with 6-pt straight metric)
-    if k_raw < STRAIGHT_NEAR_K and k_mid < STRAIGHT_MID_K:
-        shape -= STRAIGHT_OFF_PEN * abs(float(cmd_offset))
-        shape -= STRAIGHT_LAT_PEN * abs(float(next_obs[10]))
-        v_next = 5.0 * float(next_obs[13])
-        if v_next >= 4.25 and abs(float(next_obs[10])) < 0.35:
-            shape += STRAIGHT_BONUS
-        elif v_next >= 4.25:
-            shape += 0.5 * STRAIGHT_BONUS
+    if abs(k_imm) < 0.10 and abs(k0) < 0.10 and abs(k1) < 0.18 and abs(k2) < 0.28:
+        shape -= 0.12 * abs(float(next_obs[10]))
+        if v_next >= 4.25:
+            shape += 0.35
 
-    # Corner grip & anti-slide shaping (aligned with 6-pt grip metric: SLIP_FULL = 12 deg = 0.209 rad)
-    if k_raw >= 0.25:
-        v_next = 5.0 * float(next_obs[13])
+    if max(abs(k_imm), abs(k0)) >= 0.25:
         yaw_next = abs(5.0 * float(next_obs[15]))
         a_lat_actual = min(6.5, v_next * yaw_next)
-        if beta_next < 0.20:
-            shape += CORNER_GRIP_BONUS * (a_lat_actual / 5.5)
+        if beta_next < 0.19:
+            shape += W_GRIP * (a_lat_actual / 5.5)
         else:
-            shape -= SLIP_PEN * (beta_next - 0.18)
-    elif beta_next > 0.20:
-        shape -= SLIP_PEN * (beta_next - 0.18)
+            shape -= W_SLIP * (beta_next - 0.17)
+    elif beta_next > 0.18:
+        shape -= W_SLIP * (beta_next - 0.16)
 
     return shape
 
 
-# ===========================================================================
-# [TODO 4] Pure tabular Q-learning training with incremental best saving
-# ===========================================================================
-VALIDATION_SEEDS = (200, 201, 202, 203)
+VALIDATION_SEEDS = (200, 201, 202)
 SURFACES = ("dry", "low-grip")
 
 
+def _surface_score(finish_rate, lap_time, straight_ratio, grip_mean):
+    if finish_rate < 0.95 or not math.isfinite(lap_time):
+        return 0.0
+    time_pts = max(0.0, min(28.0, 28.0 * (46.0 - lap_time) / 12.0))
+    straight_pts = 6.0 * min(1.0, straight_ratio / 0.70)
+    grip_pts = 6.0 * min(1.0, grip_mean / 0.50)
+    return 60.0 + time_pts + straight_pts + grip_pts
+
+
 def _validate(q_table, val_labs, seeds=VALIDATION_SEEDS):
-    """Greedy validation: finish rate and mean lap time on both surfaces."""
     stats = {}
+    scores = []
     for surface in SURFACES:
         lab = val_labs[surface]
-        finished, times = 0, []
+        finished, times, srs, gms = 0, [], [], []
         for sd in seeds:
             obs, _ = lab.reset(seed=int(sd))
             while True:
@@ -255,43 +258,51 @@ def _validate(q_table, val_labs, seeds=VALIDATION_SEEDS):
             if info["status"] == "finished":
                 finished += 1
                 times.append(float(info["time_s"]))
-        stats[surface] = (
-            finished / len(seeds),
-            float(np.mean(times)) if times else math.inf,
-        )
+                perf = lab.performance()
+                spds = np.array([x if x is not None else 0.0 for x in perf["speed_mps"]], dtype=np.float64)
+                sm = np.array(perf["straight"], dtype=bool)
+                eg = np.array([x if x is not None else 0.0 for x in perf["effective_grip"]], dtype=np.float64)
+                srs.append(float(np.mean(spds[sm] >= 4.25)) if sm.any() else 0.0)
+                gms.append(float(np.mean(eg)) if len(eg) else 0.0)
+        fr = finished / len(seeds)
+        mt = float(np.mean(times)) if times else math.inf
+        msr = float(np.mean(srs)) if srs else 0.0
+        mgm = float(np.mean(gms)) if gms else 0.0
+        sc = _surface_score(fr, mt, msr, mgm)
+        scores.append(sc)
+        stats[surface] = (fr, mt, msr, mgm, sc)
+    ok = all(stats[s][0] >= 1.0 and math.isfinite(stats[s][1]) for s in SURFACES)
+    avg_score = 0.5 * sum(scores)
+    return ok, avg_score, stats
 
-    ok = all(math.isfinite(stats[s][1]) and stats[s][0] >= 1.0 for s in SURFACES)
-    lap = sum(stats[s][1] for s in SURFACES)
-    return ok, lap, stats
 
-
-def _fmt(stats):
-    return " | ".join(
-        f"{s}: {stats[s][0] * 100:3.0f}% {stats[s][1]:6.2f}s"
-        if math.isfinite(stats[s][1])
-        else f"{s}: {stats[s][0] * 100:3.0f}%   n/a"
-        for s in SURFACES
-    )
-
-
-def train(output_path, seed=42, episodes=180):
-    """[TODO 4] Plain one-step tabular Q-learning from an all-zero table."""
+def train(output_path, seed=42, episodes=100):
+    """Pure one-step tabular Q-learning from all-zero table with uniform experience replay."""
     if episodes < 1:
-        raise ValueError("episodes must be >= 1: pure Q-learning requires training")
+        raise ValueError("episodes must be >= 1")
     rng = np.random.default_rng(seed)
     q_table = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
 
-    gamma = 0.96
-    alpha_start, alpha_end = 0.26, 0.03
-    eps_start, eps_end = 0.28, 0.02
-    val_start = 60
-    val_every = 20
+    gamma = GAMMA
+    alpha_start, alpha_end = 0.25, 0.03
+    eps_start, eps_end = 0.25, 0.015
+    val_points = set(range(max(40, episodes // 2), episodes + 1, 20))
+    val_points.add(episodes)
+
+    buf_cap = 60000
+    buf_s = np.empty(buf_cap, dtype=np.int32)
+    buf_a = np.empty(buf_cap, dtype=np.int32)
+    buf_r = np.empty(buf_cap, dtype=np.float64)
+    buf_ns = np.empty(buf_cap, dtype=np.int32)
+    buf_term = np.empty(buf_cap, dtype=np.bool_)
+    buf_len = 0
+    buf_ptr = 0
 
     labs = {s: Lab(surface=s, reward_fn=reward) for s in SURFACES}
-    val_labs = {s: Lab(surface=s, record=False) for s in SURFACES}
+    val_labs = {s: Lab(surface=s, record=True) for s in SURFACES}
 
     best_q_table = None
-    best_lap = math.inf
+    best_score = -1.0
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -323,18 +334,43 @@ def train(output_path, seed=42, episodes=180):
                 target = r_train if terminated else r_train + gamma * float(q_table[next_s].max())
                 q_table[s_idx, a_idx] += alpha * (target - q_table[s_idx, a_idx])
 
+                buf_s[buf_ptr] = s_idx
+                buf_a[buf_ptr] = a_idx
+                buf_r[buf_ptr] = r_train
+                buf_ns[buf_ptr] = next_s
+                buf_term[buf_ptr] = terminated
+                buf_ptr = (buf_ptr + 1) % buf_cap
+                if buf_len < buf_cap:
+                    buf_len += 1
+
                 obs, s_idx = next_obs, next_s
                 if terminated or truncated:
                     break
 
-            if (ep + 1) >= val_start and ((ep + 1) % val_every == 0 or ep + 1 == episodes):
-                ok, lap, stats = _validate(q_table, val_labs)
-                print(f"  val @ ep{ep + 1:3d}: {_fmt(stats)}", flush=True)
-                if ok and lap < best_lap:
-                    best_lap = lap
+            if buf_len >= 500 and REPLAY_ITERS > 0:
+                alpha_rep = alpha * REPLAY_ALPHA_SCALE
+                idxs = rng.integers(0, buf_len, size=REPLAY_ITERS)
+                for idx in idxs:
+                    si = buf_s[idx]
+                    ai = buf_a[idx]
+                    ri = buf_r[idx]
+                    nsi = buf_ns[idx]
+                    tgt = ri if buf_term[idx] else ri + gamma * float(q_table[nsi].max())
+                    q_table[si, ai] += alpha_rep * (tgt - q_table[si, ai])
+
+            if (ep + 1) in val_points:
+                ok, sc, stats = _validate(q_table, val_labs)
+                d, l = stats["dry"], stats["low-grip"]
+                print(
+                    f"  val @ ep{ep + 1:3d}: sc={sc:5.2f} | "
+                    f"D {d[0]*100:3.0f}% {d[1]:5.2f}s str={d[2]*100:2.0f}% grp={d[3]*100:4.1f}% | "
+                    f"L {l[0]*100:3.0f}% {l[1]:5.2f}s str={l[2]*100:2.0f}% grp={l[3]*100:4.1f}%",
+                    flush=True,
+                )
+                if ok and sc > best_score:
+                    best_score = sc
                     best_q_table = q_table.copy()
                     np.savez(output_path, q_table=best_q_table)
-                    print(f"  val @ ep{ep + 1:3d}: new best (combined {lap:.2f}s)", flush=True)
     finally:
         for lab in labs.values():
             lab.close()
@@ -342,14 +378,12 @@ def train(output_path, seed=42, episodes=180):
             lab.close()
 
     if best_q_table is None:
-        print("Warning: no checkpoint reached 100% finishes on both surfaces; saving final trained table")
         best_q_table = q_table.copy()
     np.savez(output_path, q_table=best_q_table)
-    print(f"Saved Q-table {best_q_table.shape} to {output_path} (best combined lap {best_lap:.2f}s)")
+    print(f"Saved Q-table {best_q_table.shape} to {output_path} (best val score {best_score:.2f})")
 
 
 def load_policy(checkpoint):
-    """Load the frozen Q-table and return a stateless, deterministic greedy policy."""
     with np.load(checkpoint) as data:
         q_table = np.array(data["q_table"], copy=True)
 
@@ -364,10 +398,9 @@ def load_policy(checkpoint):
 if __name__ == "__main__":
     import argparse
     from pathlib import Path
-
-    parser = argparse.ArgumentParser(description="Train tabular Q-learning racing policy on Shanghai")
+    parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("submission.npz"))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--episodes", type=int, default=180)
+    parser.add_argument("--episodes", type=int, default=100)
     args = parser.parse_args()
     train(args.output, args.seed, args.episodes)

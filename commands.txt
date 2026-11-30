@@ -2,7 +2,7 @@
 # Run from the project root inside the conda environment "air5058-lab1-racing".
 
 # 1) Train the Q-table (pure one-step tabular Q-learning from an all-zero table)
-python q_policy.py --output submission.npz --seed 42 --episodes 180
+python q_policy.py --output submission.npz --seed 42 --episodes 100
 
 # 2) Official performance plots -> performance-dry.png and performance-low-grip.png
 python performance_plot.py --checkpoint submission.npz --seed 1000 --output performance.png
