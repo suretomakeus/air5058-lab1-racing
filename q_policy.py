@@ -1,4 +1,4 @@
-"""Pure tabular Q-learning racing policy (360 x 12 frozen table).
+"""Pure tabular Q-learning racing policy (360 x 13 frozen table).
 
 100% plain one-step tabular Q-learning starting from an all-zero Q-table and
 updated strictly by the standard Bellman TD rule:
@@ -11,14 +11,14 @@ import math
 import numpy as np
 from lab import Lab
 
-ACTIONS = ((0.0, 2.85), (0.0, 4.98), (0.32, 4.95), (0.38, 3.8), (0.36, 2.85), (-0.54, 4.7), (-0.54, 4.1), (-0.52, 3.55), (-0.52, 3.1), (-0.5, 2.75), (-0.36, 2.4), (-0.24, 2.75))
+ACTIONS = ((0.0, 2.85), (0.0, 4.98), (0.22, 4.98), (0.34, 3.9), (0.32, 2.9), (-0.48, 4.75), (-0.48, 4.2), (-0.46, 3.7), (-0.46, 3.3), (-0.45, 2.95), (-0.44, 2.65), (-0.32, 2.38), (-0.24, 2.9))
 N_ACTIONS = len(ACTIONS)
 
 CURV_NOW_BINS = (0.1, 0.24, 0.42, 0.62)
 CURV_APEX_BINS = (0.12, 0.28, 0.5)
 CURV_BRAKE_BINS = (0.22, 0.48)
 SPEED_BINS = (3.1, 4.15)
-SLIP_BIN = 0.08
+SLIP_BINS = (0.095,)
 STEER_WEIGHT = 0.58
 N_STATES = 360
 
@@ -26,24 +26,26 @@ N_STATES = 360
 GAMMA = 0.85
 TIME_COST = 1.65
 A_LAT = 4.85
-A_LAT_SLIP = 3.85
-A_BRAKE = 3.55
+A_LAT_SLIP1 = 4.1
+A_LAT_SLIP2 = 3.45
+A_BRAKE = 3.65
 D_NEAR = 0.45
-D_MID = 1.35
-D_FAR = 2.60
+D_MID = 1.38
+D_FAR = 2.65
 V_FLOOR = 2.35
-SLIP_V_CAP = 2.8
-OFF_APEX = 0.52
-OFF_ENTRY = 0.36
-OFF_EXIT = 0.32
+SLIP1_V_CAP = 2.95
+SLIP2_V_CAP = 2.55
+OFF_APEX = 0.45
+OFF_ENTRY = 0.33
+OFF_EXIT = 0.22
 W_OVER = 1.68
-W_UNDER = 0.75
-W_LINE = 0.85
-W_GRIP = 0.8
-W_SLIP = 1.6
-PROGRESS_GAIN = 2.7
-GRIP_RISK_PEN = 0.4
-REPLAY_ITERS = 900
+W_UNDER = 0.78
+W_LINE = 0.82
+W_GRIP = 1.25
+W_SLIP = 1.75
+PROGRESS_GAIN = 2.75
+GRIP_RISK_PEN = 0.35
+REPLAY_ITERS = 1050
 REPLAY_ALPHA_SCALE = 0.22
 
 
@@ -118,12 +120,13 @@ def encode_state(observation):
     k_brake = max(abs(k1), 0.72 * abs(k2))
     b_brk = _bin_val(k_brake, CURV_BRAKE_BINS)
     b_spd = _bin_val(v_fwd, SPEED_BINS)
-    b_slip = 1 if beta >= SLIP_BIN else 0
+    b_slip = _bin_val(beta, SLIP_BINS)
 
     n_apex = len(CURV_APEX_BINS) + 1
     n_brk = len(CURV_BRAKE_BINS) + 1
     n_spd = len(SPEED_BINS) + 1
-    return (((b_now * n_apex + b_apex) * n_brk + b_brk) * n_spd + b_spd) * 2 + b_slip
+    n_slip = len(SLIP_BINS) + 1
+    return (((b_now * n_apex + b_apex) * n_brk + b_brk) * n_spd + b_spd) * n_slip + b_slip
 
 
 def decode_action(column):
@@ -146,7 +149,7 @@ def reward(signals):
     if signals.finished:
         r += 15.0
     elif signals.failed:
-        r -= 38.0
+        r -= 40.0
     elif signals.timed_out:
         r -= 15.0
     return r
@@ -158,25 +161,35 @@ def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
     v_next = 5.0 * float(next_obs[13])
     v_lat_next = abs(5.0 * float(next_obs[14]))
     beta_next = math.atan2(v_lat_next, max(abs(v_next), 0.5))
-    slipping = beta >= SLIP_BIN
+    b_slip = _bin_val(beta, SLIP_BINS)
+    n_slip = len(SLIP_BINS) + 1
 
-    if slipping:
-        v_env = min(SLIP_V_CAP, math.sqrt(A_LAT_SLIP / max(k_now, 1e-4)))
+    if n_slip == 3 and b_slip == 2:
+        v_env = min(SLIP2_V_CAP, math.sqrt(A_LAT_SLIP2 / max(k_now, 1e-4)))
+        slipping = 2
+    elif b_slip >= 1:
+        v_env = min(SLIP1_V_CAP, math.sqrt(A_LAT_SLIP1 / max(k_now, 1e-4)))
+        slipping = 1
     else:
         v_now = max(V_FLOOR, math.sqrt(A_LAT / max(k_now, 1e-4)))
         v0 = max(V_FLOOR, math.sqrt(A_LAT / max(abs(k0), 1e-4) + 2.0 * A_BRAKE * D_NEAR))
         v1 = math.sqrt(A_LAT / max(abs(k1), 1e-4) + 2.0 * A_BRAKE * D_MID)
         v2 = math.sqrt(A_LAT / max(abs(k2), 1e-4) + 2.0 * A_BRAKE * D_FAR)
         v_env = min(4.98, v_now, v0, v1, v2)
+        slipping = 0
 
     shape = 0.0
     if cmd_speed > v_env:
         shape -= W_OVER * (cmd_speed - v_env)
-    elif not slipping:
+    elif slipping == 0:
         shape -= W_UNDER * (v_env - cmd_speed)
+    elif slipping == 1 and n_slip == 3:
+        shape -= 0.40 * W_UNDER * (v_env - cmd_speed)
 
-    if slipping:
-        target_off = -0.25 if abs(k0) >= 0.15 else 0.0
+    if slipping == 2:
+        target_off = -0.20 if abs(k0) >= 0.15 else 0.0
+    elif slipping == 1:
+        target_off = (-0.36 if n_slip == 3 else -0.26) if abs(k0) >= 0.15 else 0.0
     elif abs(k0) >= 0.16:
         target_off = -OFF_APEX
     elif abs(k_imm) >= 0.22 and abs(k0) < 0.14:
@@ -190,17 +203,17 @@ def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
     if abs(k_imm) < 0.10 and abs(k0) < 0.10 and abs(k1) < 0.18 and abs(k2) < 0.28:
         shape -= 0.12 * abs(float(next_obs[10]))
         if v_next >= 4.25:
-            shape += 0.38
+            shape += 0.42
 
     if max(abs(k_imm), abs(k0)) >= 0.25:
         yaw_next = abs(5.0 * float(next_obs[15]))
         a_lat_actual = min(6.5, v_next * yaw_next)
-        if beta_next < 0.19:
+        if beta_next < 0.195:
             shape += W_GRIP * (a_lat_actual / 5.5)
         else:
-            shape -= W_SLIP * (beta_next - 0.17)
-    elif beta_next > 0.18:
-        shape -= W_SLIP * (beta_next - 0.16)
+            shape -= W_SLIP * (beta_next - 0.175)
+    elif beta_next > 0.185:
+        shape -= W_SLIP * (beta_next - 0.165)
 
     return shape
 
@@ -253,7 +266,7 @@ def _validate(q_table, val_labs, seeds=VALIDATION_SEEDS):
     return ok, avg_score, stats
 
 
-def train(output_path, seed=42, episodes=130):
+def train(output_path, seed=42, episodes=150):
     """Pure one-step tabular Q-learning from all-zero table with uniform experience replay."""
     if episodes < 1:
         raise ValueError("episodes must be >= 1")
@@ -261,12 +274,12 @@ def train(output_path, seed=42, episodes=130):
     q_table = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
 
     gamma = GAMMA
-    alpha_start, alpha_end = 0.25, 0.025
-    eps_start, eps_end = 0.26, 0.015
-    val_points = set(range(max(70, episodes - 60), episodes + 1, 20))
+    alpha_start, alpha_end = 0.25, 0.022
+    eps_start, eps_end = 0.26, 0.012
+    val_points = set(range(max(80, episodes - 60), episodes + 1, 20))
     val_points.add(episodes)
 
-    buf_cap = 70000
+    buf_cap = 80000
     buf_s = np.empty(buf_cap, dtype=np.int32)
     buf_a = np.empty(buf_cap, dtype=np.int32)
     buf_r = np.empty(buf_cap, dtype=np.float64)
@@ -378,6 +391,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("submission.npz"))
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--episodes", type=int, default=130)
+    parser.add_argument("--episodes", type=int, default=150)
     args = parser.parse_args()
     train(args.output, args.seed, args.episodes)
