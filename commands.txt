@@ -1,0 +1,12 @@
+# AIR5058 Lab1 Racing - reproduction commands
+# Run from the project root inside the conda environment "air5058-lab1-racing".
+
+# 1) Train the Q-table (pure one-step tabular Q-learning from an all-zero table)
+python q_policy.py --output submission.npz --seed 42 --episodes 180
+
+# 2) Official performance plots -> performance-dry.png and performance-low-grip.png
+python performance_plot.py --checkpoint submission.npz --seed 1000 --output performance.png
+
+# 3) Watch one complete lap (close the MuJoCo window to exit)
+python visualize_lap.py --checkpoint submission.npz --surface dry --seed 1000
+python visualize_lap.py --checkpoint submission.npz --surface low-grip --seed 1000

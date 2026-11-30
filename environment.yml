@@ -1,0 +1,11 @@
+name: air5058-lab1-racing
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - mujoco==3.17.0
+      - gymnasium==1.2.3
+      - "numpy>=1.26,<3"
+      - "matplotlib>=3.8"

@@ -1,0 +1,12 @@
+.venv/
+.workbuddy/
+__pycache__/
+*.py[cod]
+*.zip
+*.mp4
+*.log
+baseline_perf-*.png
+baseline_submission.npz
+runs/
+cloud_runs/
+.DS_Store
