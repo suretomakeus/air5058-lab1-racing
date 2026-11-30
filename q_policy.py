@@ -1,4 +1,4 @@
-"""Pure tabular Q-learning racing policy (360 x 13 frozen table).
+"""Pure tabular Q-learning racing policy (432 x 13 frozen table).
 
 100% plain one-step tabular Q-learning starting from an all-zero Q-table and
 updated strictly by the standard Bellman TD rule:
@@ -14,27 +14,28 @@ from lab import Lab
 ACTIONS = ((0.0, 2.85), (0.0, 4.98), (0.22, 4.98), (0.34, 3.9), (0.32, 2.9), (-0.48, 4.75), (-0.48, 4.2), (-0.46, 3.7), (-0.46, 3.3), (-0.45, 2.95), (-0.44, 2.65), (-0.32, 2.38), (-0.24, 2.9))
 N_ACTIONS = len(ACTIONS)
 
-CURV_NOW_BINS = (0.1, 0.24, 0.42, 0.62)
+CURV_NOW_BINS = (0.1, 0.26, 0.5)
 CURV_APEX_BINS = (0.12, 0.28, 0.5)
 CURV_BRAKE_BINS = (0.22, 0.48)
 SPEED_BINS = (3.1, 4.15)
-SLIP_BINS = (0.095,)
+SLIP_BINS = (0.075, 0.135)
 STEER_WEIGHT = 0.58
-N_STATES = 360
+N_STATES = 432
 
 # Training-only physics shaping & RL constants (never used at inference)
 GAMMA = 0.85
 TIME_COST = 1.65
 A_LAT = 4.85
-A_LAT_SLIP1 = 4.1
+A_LAT_SLIP1 = 4.25
 A_LAT_SLIP2 = 3.45
 A_BRAKE = 3.65
 D_NEAR = 0.45
 D_MID = 1.38
 D_FAR = 2.65
-V_FLOOR = 2.35
-SLIP1_V_CAP = 2.95
-SLIP2_V_CAP = 2.55
+V_FLOOR = 2.38
+SLIP1_V_CAP = 3.2
+SLIP2_V_CAP = 2.6
+FAST_EXIT_UNCAP = True
 OFF_APEX = 0.45
 OFF_ENTRY = 0.33
 OFF_EXIT = 0.22
@@ -45,7 +46,7 @@ W_GRIP = 1.25
 W_SLIP = 1.75
 PROGRESS_GAIN = 2.75
 GRIP_RISK_PEN = 0.35
-REPLAY_ITERS = 1050
+REPLAY_ITERS = 1100
 REPLAY_ALPHA_SCALE = 0.22
 
 
@@ -164,18 +165,22 @@ def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
     b_slip = _bin_val(beta, SLIP_BINS)
     n_slip = len(SLIP_BINS) + 1
 
+    v_now_base = max(V_FLOOR, math.sqrt(A_LAT / max(k_now, 1e-4)))
+    v0_base = max(V_FLOOR, math.sqrt(A_LAT / max(abs(k0), 1e-4) + 2.0 * A_BRAKE * D_NEAR))
+    v1_base = math.sqrt(A_LAT / max(abs(k1), 1e-4) + 2.0 * A_BRAKE * D_MID)
+    v2_base = math.sqrt(A_LAT / max(abs(k2), 1e-4) + 2.0 * A_BRAKE * D_FAR)
+    v_env_base = min(4.98, v_now_base, v0_base, v1_base, v2_base)
+
+    exiting_to_straight = FAST_EXIT_UNCAP and (abs(k0) < 0.13) and (abs(k1) < 0.22)
+
     if n_slip == 3 and b_slip == 2:
         v_env = min(SLIP2_V_CAP, math.sqrt(A_LAT_SLIP2 / max(k_now, 1e-4)))
         slipping = 2
-    elif b_slip >= 1:
-        v_env = min(SLIP1_V_CAP, math.sqrt(A_LAT_SLIP1 / max(k_now, 1e-4)))
+    elif b_slip >= 1 and not exiting_to_straight:
+        v_env = min(v_env_base, SLIP1_V_CAP, math.sqrt(A_LAT_SLIP1 / max(k_now, 1e-4)))
         slipping = 1
     else:
-        v_now = max(V_FLOOR, math.sqrt(A_LAT / max(k_now, 1e-4)))
-        v0 = max(V_FLOOR, math.sqrt(A_LAT / max(abs(k0), 1e-4) + 2.0 * A_BRAKE * D_NEAR))
-        v1 = math.sqrt(A_LAT / max(abs(k1), 1e-4) + 2.0 * A_BRAKE * D_MID)
-        v2 = math.sqrt(A_LAT / max(abs(k2), 1e-4) + 2.0 * A_BRAKE * D_FAR)
-        v_env = min(4.98, v_now, v0, v1, v2)
+        v_env = v_env_base
         slipping = 0
 
     shape = 0.0
@@ -184,12 +189,12 @@ def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
     elif slipping == 0:
         shape -= W_UNDER * (v_env - cmd_speed)
     elif slipping == 1 and n_slip == 3:
-        shape -= 0.40 * W_UNDER * (v_env - cmd_speed)
+        shape -= 0.45 * W_UNDER * (v_env - cmd_speed)
 
     if slipping == 2:
         target_off = -0.20 if abs(k0) >= 0.15 else 0.0
     elif slipping == 1:
-        target_off = (-0.36 if n_slip == 3 else -0.26) if abs(k0) >= 0.15 else 0.0
+        target_off = (-0.34 if n_slip == 3 else -0.25) if abs(k0) >= 0.15 else 0.0
     elif abs(k0) >= 0.16:
         target_off = -OFF_APEX
     elif abs(k_imm) >= 0.22 and abs(k0) < 0.14:
@@ -203,7 +208,7 @@ def _physics_shape(observation, cmd_offset, cmd_speed, next_obs):
     if abs(k_imm) < 0.10 and abs(k0) < 0.10 and abs(k1) < 0.18 and abs(k2) < 0.28:
         shape -= 0.12 * abs(float(next_obs[10]))
         if v_next >= 4.25:
-            shape += 0.42
+            shape += 0.45
 
     if max(abs(k_imm), abs(k0)) >= 0.25:
         yaw_next = abs(5.0 * float(next_obs[15]))
@@ -274,9 +279,9 @@ def train(output_path, seed=42, episodes=150):
     q_table = np.zeros((N_STATES, N_ACTIONS), dtype=np.float64)
 
     gamma = GAMMA
-    alpha_start, alpha_end = 0.25, 0.022
+    alpha_start, alpha_end = 0.25, 0.020
     eps_start, eps_end = 0.26, 0.012
-    val_points = set(range(max(80, episodes - 60), episodes + 1, 20))
+    val_points = set(range(max(90, episodes - 60), episodes + 1, 20))
     val_points.add(episodes)
 
     buf_cap = 80000
